@@ -25,7 +25,7 @@ concurrency:
   cancel-in-progress: false
 env:
   # quirq-ai/recipes with the `vendor` capability. TODO: move to recipes #23's merge commit.
-  RECIPES_COMMIT: 9a3edcb418da0d65e463e6fd03daa6bb7581e2f6
+  RECIPES_COMMIT: a4050522f93291b39d1a3db116e783bb7674a807
 jobs:
   bundle:
     runs-on: ubuntu-24.04
@@ -75,8 +75,8 @@ jobs:
         run: |
           qqsync mirror check "$RUNNER_TEMP/out/vendor" --dest "$RUNNER_TEMP/bundle" | tee -a "$GITHUB_STEP_SUMMARY"
           qqsync mirror gaps "$RUNNER_TEMP/bundle/mirror.json" --known "mirror/known/${{ matrix.repo }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
-          # Mirrored packages whose licence files mention the GNU GPL or LGPL, for an owner to look at.
-          python -c "import json, sys; m = json.load(open(sys.argv[1])); [print(f'review: {t}/{p[\"name\"]} {p[\"version\"]}: {\", \".join(p[\"review_files\"])}') for t, v in sorted(m['targets'].items()) for p in v['mirrored'] if p.get('review')]" "$RUNNER_TEMP/bundle/mirror.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Mirrored packages an owner should look at before the bundle is public, and why.
+          python -c "import json, sys; m = json.load(open(sys.argv[1])); [print(f'review: {t}/{p[\"name\"]} {p[\"version\"]}: {\"; \".join(p[\"review\"])}') for t, v in sorted(m['targets'].items()) for p in v['mirrored'] if p.get('review')]" "$RUNNER_TEMP/bundle/mirror.json" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: blocked-registry fetch from the bundle
         run: |
           qqsync mirror trial "$RUNNER_TEMP/out/vendor" "$RUNNER_TEMP/bundle" \

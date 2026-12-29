@@ -248,8 +248,11 @@ from with the package registries out of reach. The build tool writes a vendor fo
   (`mirror.ALLOWED`), whose every licence statement agrees with it (an SPDX id, classifier or
   common name it can read, naming one of its ids), and that ship a non-empty LICENSE, LICENCE or
   COPYING-type file (AUTHORS, NOTICE and README files do not count; a GNU GPL-family licence file
-  the metadata does not state leaves the package out). It records each file's sha256, marks
-  packages whose licence files mention the GPL or LGPL with `review`, and lists any file in the
+  the metadata does not state leaves the package out). An SPDX statement must itself be allowed (`MIT AND GPL-3.0-only` is not). It records each
+  file's sha256, ships the licence files of packages vendored inside a package, and marks with
+  `review` (a list of reasons) any package whose licence files, vendored packages or SBOM mention
+  another licence (GPL, LGPL or AGPL included), that ships compiled libraries (and whether it has
+  an SBOM), or whose licence file is not recognisably the stated licence's text, and lists any file in the
   vendor folder that the report does not name. It writes `DIR/mirror.json` (`qq-mirror/1`)
   listing every package left out with its reason. A git dependency is never mirrored. When a
   package ships no licence text but its metadata states exactly `Apache-2.0`, the mirror adds

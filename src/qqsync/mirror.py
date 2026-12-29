@@ -159,8 +159,24 @@ PLAIN_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?")
 PLAIN_VERSION = re.compile(r"[A-Za-z0-9!+_.-]{1,64}")
 LICENCE_TEXT_NAMES = ("license", "licence", "copying")
 NOT_LICENCE_TEXT = ("authors", "notice", "readme", "contributors", "changelog", "history")
-GPL_HEADING = re.compile(r"GNU (LESSER |LIBRARY |AFFERO )?GENERAL PUBLIC LICEN[CS]E", re.I)
-GPL_MENTION = re.compile(r"\b(L?GPL|GNU (LESSER |LIBRARY |AFFERO )?GENERAL PUBLIC LICEN[CS]E)", re.I)
+GPL_HEADING = re.compile(r"GNU\s+((LESSER|LIBRARY|AFFERO)\s+)?GENERAL\s+PUBLIC\s+LICEN[CS]E", re.I)
+GPL_MENTION = re.compile(r"\b([AL]?GPL|GNU\s+((LESSER|LIBRARY|AFFERO)\s+)?GENERAL\s+PUBLIC\s+LICEN[CS]E)", re.I)
+# Words that mark a licence text as not the plain permissive one its metadata states.
+DOUBTFUL = re.compile(r"business\s+source|non-?\s*commercial|commons\s+clause|eclipse\s+public\s+license"
+                      r"|server\s+side\s+public|elastic\s+license|creative\s+commons\s+attribution", re.I)
+# A phrase each allowed licence's own text carries, to tell its text from a one-line pointer or
+# another licence. Whitespace is collapsed and case ignored before matching.
+FINGERPRINTS = {
+    "MIT": ("permission is hereby granted",), "MIT-0": ("permission is hereby granted",),
+    "MIT-CMU": ("permission to use, copy, modify", "permission is hereby granted"),
+    "BSD-2-Clause": ("redistribution and use in source and binary forms",),
+    "BSD-3-Clause": ("redistribution and use in source and binary forms",),
+    "Apache-2.0": ("apache license", "licensed under the apache license"),
+    "ISC": ("permission to use, copy, modify",), "0BSD": ("permission to use, copy, modify",),
+    "PSF-2.0": ("python software foundation",), "Python-2.0": ("python software foundation",),
+    "MPL-2.0": ("mozilla public license",), "Unlicense": ("free and unencumbered", "unlicense"),
+    "CC0-1.0": ("cc0", "creative commons zero", "no copyright"), "Zlib": ("provided 'as-is'", "provided \"as-is\""),
+}
 # What each licence classifier, or a common plain-text licence name, can mean. A statement agrees
 # with a package's licence when it names at least one of its licence ids.
 CLASSIFIER_IDS = {
@@ -216,6 +232,9 @@ def statements_agree(pkg: dict) -> tuple[bool, str]:
             text = value.strip()
             said = TEXT_IDS.get(text.lower().rstrip("."))
             if said is None and _is_spdx(text):
+                allowed, why = licence_allowed(text)
+                if not allowed:  # an expression must itself be allowed: `MIT AND GPL-3.0-only` is not
+                    return False, f"its licence statement {field}: {value[:120]!r}: {why}"
                 said = _ids(text)
         else:
             return False, f"a licence statement in field {field!r} it does not know"
@@ -238,6 +257,51 @@ def _is_licence_text(path: Path, rel: str) -> bool:
 
 def _gpl_heading(path: Path) -> bool:
     return bool(GPL_HEADING.search(path.read_text("utf-8", "replace")[:400]))
+
+
+def _flat(path: Path) -> str:
+    return re.sub(r"\s+", " ", path.read_text("utf-8", "replace")).lower()
+
+
+def review(pkg: dict, texts: list[tuple[str, Path]], nested: list[tuple[str, Path]]) -> tuple[list[str], list[str]]:
+    """Why an owner should look at a mirrored package before the bundle is public, and which files.
+
+    Not a refusal: the package's own licence is allowed and agrees. These are the things that
+    licence does not cover or that the mirror cannot judge: GPL-family text in any licence file
+    (its own or a vendored package's), vendored packages' metadata naming another licence, SBOM
+    licences off the allowlist, compiled libraries (with or without an SBOM), and a licence file
+    that is not recognisably the text of the stated licence."""
+    reasons, files = [], []
+    for rel, path in texts + nested:
+        if GPL_MENTION.search(path.read_text("utf-8", "replace")):
+            files.append(rel)
+    if files:
+        reasons.append("a licence file mentions the GNU GPL, LGPL or AGPL")
+    odd_nested = [m for m in pkg.get("nested_metadata") or [] if isinstance(m, dict) and any(
+        GPL_MENTION.search(str(st.get("value", ""))) or not statements_agree(
+            {"license": pkg["license"], "license_statements": [st]})[0]
+        for st in m.get("license_statements") or [] if isinstance(st, dict))]
+    if odd_nested:
+        reasons.append("it carries vendored packages whose metadata states another licence: " + ", ".join(
+            f"{m.get('name')} {m.get('version')}" for m in odd_nested[:10]))
+    sbom = pkg.get("sbom") or {}
+    off = [lic for lic in sbom.get("licenses") or [] if not licence_allowed(lic)[0]]
+    if off:
+        reasons.append("its SBOM states licences off the allowlist: " + ", ".join(off[:10]))
+    compiled = (pkg.get("compiled") or {}).get("count") or 0
+    if compiled:
+        reasons.append(f"it ships {compiled} compiled librar{'y' if compiled == 1 else 'ies'}"
+                       + ("" if sbom.get("files") else ", no SBOM"))
+    ids = _ids(pkg["license"])
+    flat = [(rel, _flat(path)) for rel, path in texts]
+    if not any(any(f in text for i in ids for f in FINGERPRINTS.get(i, ())) for _, text in flat):
+        reasons.append(f"no licence file is recognisably the text of {pkg['license']}")
+        files += [rel for rel, _ in flat if rel not in files]
+    doubtful = [rel for rel, text in flat if DOUBTFUL.search(text)]
+    if doubtful:
+        reasons.append("a licence file uses terms such as business source, non-commercial or EPL")
+        files += [rel for rel in doubtful if rel not in files]
+    return reasons, files
 
 
 
@@ -287,6 +351,8 @@ def check(vendor_dir: Path, dest: Path) -> dict:
                 continue
             files = [_inside(report.parent, f) for f in pkg.get("files", [])]
             licences = [_inside(report.parent, f) for f in pkg.get("license_files", [])]
+            nested = [_inside(report.parent, f) for f in pkg.get("nested_license_files", [])]
+            nested_rels = [str(f.relative_to(report.parent.resolve())) for f in nested]
             if not files:
                 raise MirrorError(f"{report}: package {name!r} lists no files")
             root = report.parent.resolve()
@@ -303,7 +369,7 @@ def check(vendor_dir: Path, dest: Path) -> dict:
                     leave(why)
                     continue
             digests = {}
-            for src in files + licences:
+            for src in files + licences + nested:
                 rel = src.relative_to(root)
                 out = dest / target / rel
                 out.parent.mkdir(parents=True, exist_ok=True)
@@ -311,12 +377,12 @@ def check(vendor_dir: Path, dest: Path) -> dict:
                 digests[str(rel)] = hashlib.sha256(out.read_bytes()).hexdigest()
             entry = {"name": name, "version": version, "license": pkg["license"],
                      "files": [str(f.relative_to(root)) for f in files],
-                     "license_files": rels, "sha256": digests}
-            mentions = [r for f, r in zip(licences, rels) if GPL_MENTION.search(f.read_text("utf-8", "replace"))]
-            if mentions:
-                entry["review"] = ("a licence file mentions the GNU GPL or LGPL, for example for a bundled"
-                                   " library: an owner should look before the bundle is public")
-                entry["review_files"] = mentions
+                     "license_files": rels, "nested_license_files": nested_rels, "sha256": digests}
+            texts = [(r, f) for f, r in zip(licences, rels) if _is_licence_text(f, r)]
+            reasons, review_files = review(pkg, texts, list(zip(nested_rels, nested)))
+            if reasons:
+                entry["review"] = reasons
+                entry["review_files"] = review_files
             if supplied is not None:
                 rel = f"licenses/{name}-{version}/LICENSE.{supplied['spdx']}.supplied.txt"
                 out = dest / target / rel

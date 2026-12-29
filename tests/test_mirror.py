@@ -24,7 +24,7 @@ def vendor(tmp_path, packages):
     (base / "licenses").mkdir()
     for p in packages:
         p = dict(p)
-        for f in p.get("files", []) + p.get("license_files", []):
+        for f in p.get("files", []) + p.get("license_files", []) + p.get("nested_license_files", []):
             (base / f).parent.mkdir(parents=True, exist_ok=True)
             (base / f).write_text(p.get("contents", {}).get(f, f"{f}\n"))
     (base / "vendor.json").write_text(json.dumps({"schema": "qq-vendor/1", "packages": [
@@ -206,7 +206,9 @@ def stated(name, licence, statements, files=("LICENSE",), contents=None):
     p = pkg(name, licence, lic_files=False)
     p["license_files"] = [f"licenses/{name}/{f}" for f in files]
     p["license_statements"] = [{"field": f, "value": v} for f, v in statements]
-    p["contents"] = {f"licenses/{name}/{k}": v for k, v in (contents or {}).items()}
+    texts = {"LICENSE": "MIT License\n\nPermission is hereby granted, free of charge, to any person\n"}
+    texts.update(contents or {})
+    p["contents"] = {f"licenses/{name}/{k}": v for k, v in texts.items()}
     return p
 
 
@@ -230,14 +232,14 @@ def test_every_statement_must_agree_and_a_real_licence_file_is_needed(tmp_path):
         stated("empty", "MIT", [("License", "MIT")], contents={"LICENSE": "  \n"}),
         stated("apachegpl", "Apache-2.0", [("License", "Apache-2.0"), GPL3_CLASSIFIER], files=("AUTHORS",)),
         stated("mentions", "MIT-CMU", [("License-Expression", "MIT-CMU")],
-               contents={"LICENSE": "MIT-CMU text\nThe bundled libfoo is under the GNU LGPL 2.1.\n"}),
+               contents={"LICENSE": "Permission to use, copy, modify\nThe bundled libfoo is under the GNU LGPL 2.1.\n"}),
     ])
     m = mirror.check(v, tmp_path / "bundle")
     t = m["targets"]["server"]
     kept = {p["name"]: p for p in t["mirrored"]}
     assert sorted(kept) == ["either", "mentions", "ok"]
     reasons = {p["name"]: p["reason"] for p in t["left_out"]}
-    assert "conflicts with MIT" in reasons["twoexpr"]
+    assert "GPL-3.0 is not on the allowlist" in reasons["twoexpr"]
     for n in ("gplclass", "apachegpl"):  # a classifier the mirror has no mapping for counts against
         assert "GNU General Public License v3" in reasons[n] and "can read" in reasons[n], reasons[n]
     for n in ("noncomm", "gpltext"):
@@ -270,3 +272,47 @@ def test_a_file_the_report_does_not_list_is_named(tmp_path):
     left = mirror.check(v, tmp_path / "bundle")["targets"]["server"]["left_out"]
     assert left == [{"name": "odd-1.0.tar.bz2", "version": None,
                      "reason": "a file in the vendor folder that its report does not list"}]
+
+
+def test_an_allowed_expression_with_a_disallowed_part_is_refused(tmp_path):
+    v = vendor(tmp_path, [
+        stated("andgpl", "MIT", [("License", "MIT AND GPL-3.0-only"), MIT_CLASSIFIER]),
+        stated("withcc", "Apache-2.0", [("License", "Apache-2.0 WITH Commons-Clause")],
+               contents={"LICENSE": "Apache License\n"}),
+        stated("orgpl", "MIT", [("License", "MIT OR GPL-3.0-only"), MIT_CLASSIFIER]),
+    ])
+    t = mirror.check(v, tmp_path / "bundle")["targets"]["server"]
+    assert [p["name"] for p in t["mirrored"]] == ["orgpl"]  # a choice that includes an allowed licence
+    reasons = {p["name"]: p["reason"] for p in t["left_out"]}
+    assert "not on the allowlist" in reasons["andgpl"] and "not on the allowlist" in reasons["withcc"]
+
+
+def test_the_review_list(tmp_path):
+    mit = "Permission is hereby granted, free of charge\n"
+    carrier = stated("carrier", "MIT", [("License-Expression", "MIT")])
+    carrier["nested_license_files"] = ["licenses/carrier/nested/_vendor/auto/LICENSE"]
+    carrier["contents"]["licenses/carrier/nested/_vendor/auto/LICENSE"] = "GNU  LESSER\n  GENERAL PUBLIC   LICENSE\n"
+    carrier["nested_metadata"] = [{"path": "x/METADATA", "name": "auto", "version": "2.2.2",
+                                   "license_statements": [{"field": "License", "value": "LGPLv3"}]}]
+    compiled = stated("compiled", "MIT", [("License-Expression", "MIT")])
+    compiled["compiled"] = {"count": 3, "files": ["a.so"]}
+    sbom = stated("sbom", "MIT", [("License-Expression", "MIT")])
+    sbom["compiled"] = {"count": 1, "files": ["a.so"]}
+    sbom["sbom"] = {"files": ["licenses/sbom/sboms/x.json"], "licenses": ["MIT", "LGPL-2.1-or-later"]}
+    pointer = stated("pointer", "MIT", [("License-Expression", "MIT")], contents={"LICENSE": "See our website.\n"})
+    bsl = stated("bsl", "MIT", [("License-Expression", "MIT")],
+                 contents={"LICENSE": mit + "Business Source License 1.1 applies to the server.\n"})
+    agpl = stated("agpl", "MIT", [("License-Expression", "MIT")], contents={"LICENSE": mit + "parts are AGPL\n"})
+    clean = stated("clean", "MIT", [("License-Expression", "MIT")])
+    v = vendor(tmp_path, [carrier, compiled, sbom, pointer, bsl, agpl, clean])
+    kept = {p["name"]: p for p in mirror.check(v, tmp_path / "bundle")["targets"]["server"]["mirrored"]}
+    assert sorted(kept) == ["agpl", "bsl", "carrier", "clean", "compiled", "pointer", "sbom"]
+    r = {n: " | ".join(p.get("review", [])) for n, p in kept.items()}
+    assert "GNU GPL, LGPL or AGPL" in r["carrier"] and "auto 2.2.2" in r["carrier"]
+    assert kept["carrier"]["review_files"] == ["licenses/carrier/nested/_vendor/auto/LICENSE"]
+    assert (tmp_path / "bundle/server/licenses/carrier/nested/_vendor/auto/LICENSE").exists()
+    assert "3 compiled libraries, no SBOM" in r["compiled"]
+    assert "1 compiled library" in r["sbom"] and "no SBOM" not in r["sbom"] and "LGPL-2.1-or-later" in r["sbom"]
+    assert "no licence file is recognisably the text of MIT" in r["pointer"]
+    assert "business source" in r["bsl"] and "AGPL" in r["agpl"]
+    assert r["clean"] == ""
