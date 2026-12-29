@@ -238,6 +238,33 @@ line: access is the repo's collaborators, and an invitation gives no access unti
 TODO(suraj): qq already wraps `gh` in its own `backends/github.py`; say if this backend should
 live there instead.
 
+## Mirror bundles: `qqsync mirror` (V1-SYN-01)
+
+A product's dependencies, licence-checked, as one reproducible tarball that a build can install
+from with the package registries out of reach. The build tool writes a vendor folder (quirq-ai/recipes
+`qqrecipes execute vendor`); sync never looks inside the packages, only at its `vendor.json`.
+
+- `mirror check VENDOR_DIR --dest DIR` keeps packages whose SPDX licence is on the allowlist
+  (`mirror.ALLOWED`) and that ship a licence file, and writes `DIR/mirror.json` (`qq-mirror/1`)
+  listing every package left out with its reason. A git dependency is never mirrored. When a
+  package ships no licence text but its metadata states exactly `Apache-2.0`, the mirror adds
+  SPDX's unmodified text (pinned by sha256 in `mirror.SUPPLIED`) and marks it
+  `supplied by the mirror` with where the licence was stated; a vague or conflicting statement is
+  refused.
+- `mirror gaps DIR/mirror.json --known mirror/known/<repo>.json` fails only on a left-out package
+  that the repo's known list does not name.
+- `mirror trial VENDOR_DIR DIR --known ... --dest D` is the bundle plus the known left-out packages,
+  for the blocked-registry fetch in `.github/workflows/mirror.yml`.
+- `mirror pack DIR --out FILE` writes a tarball that depends only on names and contents.
+
+Known left out for xo-space (`mirror/known/xo-space.json`), so a blocked-registry build still
+fetches them upstream: **composio** (states Apache only through a classifier with no version, and
+ships no licence file) and **xo-launchpad** (quirq's own git dependency, fetched from its repo).
+
+`.github/workflows/mirror.yml` runs weekly (Monday 07:41 UTC) and by hand. Its `bundle` job is
+read-only. Its `publish` job pushes to `ghcr.io/quirq-ai/qq-mirror-<repo>` with `packages: write`,
+and runs only when the repository variable `QQ_MIRROR_PUBLISH` is `true`. Packages start private.
+
 ## Develop
 
 ```sh

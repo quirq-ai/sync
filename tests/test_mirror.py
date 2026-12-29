@@ -186,3 +186,15 @@ def test_gaps_fail_only_on_a_new_one(tmp_path, capsys):
     assert main(["mirror", "gaps", str(tmp_path / "m.json"), "--known", str(tmp_path / "k.json")]) == 1
     out = capsys.readouterr().out
     assert "NEW GAP: server/newpkg" in out and "known, still fetched upstream: server/composio" in out
+
+
+def test_trial_adds_only_the_known_left_out_packages(tmp_path):
+    v = vendor(tmp_path, [pkg("a", "MIT"), pkg("composio", "Apache-2.0", lic_files=False),
+                          pkg("gpl", "GPL-3.0-only")])
+    mirror.check(v, tmp_path / "bundle")
+    accepted = known({"server": [{"name": "composio", "why": "classifier names no version"}]})
+    added = mirror.trial(v, tmp_path / "bundle", accepted, tmp_path / "trial")
+    assert added == ["server/composio"]
+    files = sorted(str(p.relative_to(tmp_path / "trial")) for p in (tmp_path / "trial").rglob("*") if p.is_file())
+    assert files == ["mirror.json", "server/dists/a-1.0.pkg", "server/dists/composio-1.0.pkg",
+                     "server/licenses/a/LICENSE"]  # gpl stays out: a build needing it fails

@@ -22,6 +22,8 @@
                                                    with DIR/mirror.json listing what was left out.
     qqsync mirror pack DIR --out FILE              a reproducible tarball of DIR; prints its digest.
     qqsync mirror gaps MIRROR_JSON --known FILE    fail only on a newly left-out package.
+    qqsync mirror trial VENDOR_DIR BUNDLE --known FILE --dest DIR
+                                                   the bundle plus the known left-out packages.
     qqsync project [COMMAND]                       keep working clones up to date and manage who
                                                    has access; reads no manifest. See
                                                    qqsync project --help for its commands and exit codes.
@@ -153,6 +155,16 @@ def _mirror_gaps(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mirror_trial(args: argparse.Namespace) -> int:
+    try:
+        known = json.loads(Path(args.known).read_text())
+    except (OSError, ValueError) as e:
+        raise mirror.MirrorError(str(e)) from None
+    for name in mirror.trial(Path(args.vendor_dir), Path(args.bundle), known, Path(args.dest)):
+        print(f"added from upstream (known left out): {name}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="qqsync", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -231,6 +243,12 @@ def main(argv: list[str] | None = None) -> int:
     mg.add_argument("manifest", help="a bundle's mirror.json")
     mg.add_argument("--known", required=True, help=f"the repo's accepted left-out list ({mirror.KNOWN_SCHEMA})")
     mg.set_defaults(run=_mirror_gaps)
+    mt = msub.add_parser("trial", help="the bundle plus the known left-out packages, for a blocked-registry build")
+    mt.add_argument("vendor_dir")
+    mt.add_argument("bundle")
+    mt.add_argument("--known", required=True)
+    mt.add_argument("--dest", required=True)
+    mt.set_defaults(run=_mirror_trial)
 
     project.register(sub)
 

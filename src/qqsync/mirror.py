@@ -12,6 +12,7 @@ manifest with the reason, so a build that needs it still depends on its upstream
     check VENDOR_DIR --dest DIR     copy what may be mirrored into DIR, with DIR/mirror.json
     pack DIR --out FILE.tar         a reproducible tarball of DIR; prints its sha256
     gaps DIR/mirror.json --known F  fail only on a left-out package F does not list
+    trial VENDOR_DIR DIR --known F --dest D   DIR plus F's packages, for the blocked-registry build
 
 The bundle is pushed and pulled as an OCI layer (`oci://` pins, see pins.py); sync itself never
 holds a registry token.
@@ -242,6 +243,32 @@ def gaps(manifest: dict, known: dict) -> tuple[list[str], list[str], list[str]]:
              if (t, n) in accepted]
     gone = [f"{t}/{n}" for t, n in sorted(accepted - set(out))]
     return new, still, gone
+
+
+def trial(vendor_dir: Path, bundle: Path, known: dict, dest: Path) -> list[str]:
+    """A vendor folder for the blocked-registry build: the bundle, plus the files of the known
+    left-out packages taken from VENDOR_DIR (standing in for the upstream fetch a real build still
+    makes for them). Only the known ones are added, so a build that needs any other package fails.
+    Returns the "target/name" of each added package."""
+    if known.get("schema") != KNOWN_SCHEMA:
+        raise MirrorError(f"known left-out list: schema {known.get('schema')!r}, expected {KNOWN_SCHEMA}")
+    accepted = {(t, e["name"]) for t, entries in known.get("left_out", {}).items() for e in entries}
+    if dest.exists() and any(dest.iterdir()):
+        raise MirrorError(f"{dest} is not empty")
+    shutil.copytree(bundle, dest, dirs_exist_ok=True)
+    added = []
+    for report in sorted(Path(vendor_dir).glob("*/vendor.json")):
+        target = report.parent.name
+        for pkg in json.loads(report.read_text()).get("packages", []):
+            if (target, pkg.get("name")) not in accepted:
+                continue
+            for f in pkg.get("files", []):
+                src = _inside(report.parent, f)
+                out = dest / target / src.relative_to(report.parent.resolve())
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, out)
+            added.append(f"{target}/{pkg['name']}")
+    return added
 
 
 def pack(src: Path, out: Path) -> str:
