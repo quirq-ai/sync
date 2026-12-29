@@ -157,3 +157,32 @@ def test_a_package_with_its_own_licence_file_gets_nothing_supplied(tmp_path):
     v = vendor(tmp_path, [apache("own", [APACHE_CLASSIFIER], lic_files=["licenses/own/LICENSE", "licenses/own/NOTICE"])])
     kept = mirror.check(v, tmp_path / "bundle")["targets"]["server"]["mirrored"]
     assert [p["name"] for p in kept] == ["own"] and "supplied_license" not in kept[0]
+
+
+def known(entries):
+    return {"schema": "qq-mirror-known/1", "left_out": entries}
+
+
+def test_gaps_fail_only_on_a_new_one(tmp_path, capsys):
+    manifest = {"targets": {"server": {"mirrored": [], "left_out": [
+        {"name": "composio", "version": "0.18.3", "reason": "no licence file to ship with it"},
+        {"name": "xo-launchpad", "version": "0.2.0", "reason": "not mirrored: git dependency"}]}}}
+    accepted = known({"server": [{"name": "composio", "why": "Apache classifier, no version"},
+                                 {"name": "xo-launchpad", "why": "own git dependency"},
+                                 {"name": "fixed", "why": "was missing a licence file"}]})
+    new, still, gone = mirror.gaps(manifest, accepted)
+    assert new == [] and len(still) == 2 and gone == ["server/fixed"]
+    manifest["targets"]["server"]["left_out"].append({"name": "newpkg", "version": "1", "reason": "licence GPL"})
+    new, _, _ = mirror.gaps(manifest, accepted)
+    assert new == ["server/newpkg 1: licence GPL"]
+    # Another target with the same name is not covered by the first target's entry.
+    manifest["targets"]["worker"] = {"mirrored": [], "left_out": [{"name": "composio", "version": "x", "reason": "r"}]}
+    assert "worker/composio x: r" in mirror.gaps(manifest, accepted)[0]
+    with pytest.raises(mirror.MirrorError, match="schema"):
+        mirror.gaps(manifest, {"schema": "nope"})
+    # Through the command line: exit 1 and the new gap named.
+    (tmp_path / "m.json").write_text(json.dumps(manifest))
+    (tmp_path / "k.json").write_text(json.dumps(accepted))
+    assert main(["mirror", "gaps", str(tmp_path / "m.json"), "--known", str(tmp_path / "k.json")]) == 1
+    out = capsys.readouterr().out
+    assert "NEW GAP: server/newpkg" in out and "known, still fetched upstream: server/composio" in out

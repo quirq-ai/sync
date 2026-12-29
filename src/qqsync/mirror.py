@@ -11,6 +11,7 @@ manifest with the reason, so a build that needs it still depends on its upstream
 
     check VENDOR_DIR --dest DIR     copy what may be mirrored into DIR, with DIR/mirror.json
     pack DIR --out FILE.tar         a reproducible tarball of DIR; prints its sha256
+    gaps DIR/mirror.json --known F  fail only on a left-out package F does not list
 
 The bundle is pushed and pulled as an OCI layer (`oci://` pins, see pins.py); sync itself never
 holds a registry token.
@@ -219,6 +220,28 @@ def check(vendor_dir: Path, dest: Path) -> dict:
         manifest["targets"][target] = {"mirrored": kept, "left_out": left_out}
     (dest / "mirror.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     return manifest
+
+
+KNOWN_SCHEMA = "qq-mirror-known/1"
+
+
+def gaps(manifest: dict, known: dict) -> tuple[list[str], list[str], list[str]]:
+    """Compare a bundle's left-out packages with a repo's list of known ones.
+
+    Returns (new, known_still_out, no_longer_out), each as "target/name" lines with the reason. Only
+    `new` is a failure: a known gap (one the repo has accepted, with why) stays listed, not red, and a
+    known one that is now mirrored is a note to trim the list. Matching is by target and name, so a
+    version bump of a known package is not a new gap."""
+    if known.get("schema") != KNOWN_SCHEMA:
+        raise MirrorError(f"known left-out list: schema {known.get('schema')!r}, expected {KNOWN_SCHEMA}")
+    accepted = {(t, e["name"]) for t, entries in known.get("left_out", {}).items() for e in entries}
+    out = {(t, p["name"]): p for t, v in manifest.get("targets", {}).items() for p in v["left_out"]}
+    new = [f"{t}/{n} {p.get('version')}: {p['reason']}" for (t, n), p in sorted(out.items())
+           if (t, n) not in accepted]
+    still = [f"{t}/{n} {p.get('version')}: {p['reason']}" for (t, n), p in sorted(out.items())
+             if (t, n) in accepted]
+    gone = [f"{t}/{n}" for t, n in sorted(accepted - set(out))]
+    return new, still, gone
 
 
 def pack(src: Path, out: Path) -> str:

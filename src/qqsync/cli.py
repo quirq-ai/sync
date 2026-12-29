@@ -21,6 +21,7 @@
     qqsync mirror check VENDOR_DIR --dest DIR      copy the packages whose licence may be mirrored,
                                                    with DIR/mirror.json listing what was left out.
     qqsync mirror pack DIR --out FILE              a reproducible tarball of DIR; prints its digest.
+    qqsync mirror gaps MIRROR_JSON --known FILE    fail only on a newly left-out package.
     qqsync project [COMMAND]                       keep working clones up to date and manage who
                                                    has access; reads no manifest. See
                                                    qqsync project --help for its commands and exit codes.
@@ -131,6 +132,27 @@ def _mirror_pack(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mirror_gaps(args: argparse.Namespace) -> int:
+    try:
+        manifest = json.loads(Path(args.manifest).read_text())
+        known = json.loads(Path(args.known).read_text())
+    except (OSError, ValueError) as e:
+        raise mirror.MirrorError(str(e)) from None
+    new, still, gone = mirror.gaps(manifest, known)
+    for line in still:
+        print(f"known, still fetched upstream: {line}")
+    for line in gone:
+        print(f"note: {line} is listed as left out but is now mirrored; trim {args.known}")
+    for line in new:
+        print(f"NEW GAP: {line}")
+    if new:
+        print(f"qqsync mirror: {len(new)} package(s) newly left out; a build without the upstream"
+              f" registry would fail on them. Add them to {args.known} with why, or fix the cause.",
+              file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="qqsync", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -205,6 +227,10 @@ def main(argv: list[str] | None = None) -> int:
     mp.add_argument("dir")
     mp.add_argument("--out", required=True)
     mp.set_defaults(run=_mirror_pack)
+    mg = msub.add_parser("gaps", help="fail only on a left-out package the known list does not name")
+    mg.add_argument("manifest", help="a bundle's mirror.json")
+    mg.add_argument("--known", required=True, help=f"the repo's accepted left-out list ({mirror.KNOWN_SCHEMA})")
+    mg.set_defaults(run=_mirror_gaps)
 
     project.register(sub)
 
