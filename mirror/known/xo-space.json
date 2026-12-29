@@ -1,0 +1,9 @@
+{
+  "schema": "qq-mirror-known/1",
+  "left_out": {
+    "server": [
+      {"name": "composio", "why": "states Apache only as a classifier with no version and ships no licence file, so the mirror may not supply the text (coordinator, 2026-12-29); fetched upstream"},
+      {"name": "xo-launchpad", "why": "a git dependency of quirq's own; fetched from its repo at the pinned commit, never mirrored"}
+    ]
+  }
+}

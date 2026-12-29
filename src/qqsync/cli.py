@@ -18,6 +18,12 @@
     qqsync init DIR --kind KIND [--kind KIND ...] --kinds KINDS_TOML --promoted PROMOTED_TOML
                 --qq-version V                     write DIR/infra/repo.toml for a new repo: one
                                                    target per kind and the toolchains they need.
+    qqsync mirror check VENDOR_DIR --dest DIR      copy the packages whose licence may be mirrored,
+                                                   with DIR/mirror.json listing what was left out.
+    qqsync mirror pack DIR --out FILE              a reproducible tarball of DIR; prints its digest.
+    qqsync mirror gaps MIRROR_JSON --known FILE    fail only on a newly left-out package.
+    qqsync mirror trial VENDOR_DIR BUNDLE --known FILE --dest DIR
+                                                   the bundle plus the known left-out packages.
     qqsync project [COMMAND]                       keep working clones up to date and manage who
                                                    has access; reads no manifest. See
                                                    qqsync project --help for its commands and exit codes.
@@ -29,8 +35,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
-from qqsync import __version__
+from qqsync import __version__, mirror
 from qqsync.errors import ManifestError
 from qqsync.guard import GuardError, scan
 from qqsync.init import InitError, init
@@ -113,6 +120,51 @@ def _init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mirror_check(args: argparse.Namespace) -> int:
+    manifest = mirror.check(Path(args.vendor_dir), Path(args.dest))
+    for target, t in sorted(manifest["targets"].items()):
+        print(f"{target}: {len(t['mirrored'])} mirrored, {len(t['left_out'])} left out")
+        for p in t["left_out"]:
+            print(f"  left out {p['name']} {p['version']}: {p['reason']}")
+    return 0
+
+
+def _mirror_pack(args: argparse.Namespace) -> int:
+    print(mirror.pack(Path(args.dir), Path(args.out)))
+    return 0
+
+
+def _mirror_gaps(args: argparse.Namespace) -> int:
+    try:
+        manifest = json.loads(Path(args.manifest).read_text())
+        known = json.loads(Path(args.known).read_text())
+    except (OSError, ValueError) as e:
+        raise mirror.MirrorError(str(e)) from None
+    new, still, gone = mirror.gaps(manifest, known)
+    for line in still:
+        print(f"known, still fetched upstream: {line}")
+    for line in gone:
+        print(f"note: {line} is listed as left out but is now mirrored; trim {args.known}")
+    for line in new:
+        print(f"NEW GAP: {line}")
+    if new:
+        print(f"qqsync mirror: {len(new)} package(s) newly left out; a build without the upstream"
+              f" registry would fail on them. Add them to {args.known} with why, or fix the cause.",
+              file=sys.stderr)
+        return 1
+    return 0
+
+
+def _mirror_trial(args: argparse.Namespace) -> int:
+    try:
+        known = json.loads(Path(args.known).read_text())
+    except (OSError, ValueError) as e:
+        raise mirror.MirrorError(str(e)) from None
+    for name in mirror.trial(Path(args.vendor_dir), Path(args.bundle), known, Path(args.dest)):
+        print(f"added from upstream (known left out): {name}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="qqsync", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -177,11 +229,35 @@ def main(argv: list[str] | None = None) -> int:
     i.add_argument("--qq-version", required=True, help="the qq version the repo pins in [qq]")
     i.set_defaults(run=_init)
 
+    mi = sub.add_parser("mirror", help="licence-checked dependency bundles (V1-SYN-01)")
+    msub = mi.add_subparsers(dest="mirror_command", required=True)
+    mc = msub.add_parser("check", help="copy what may be mirrored from a vendor folder, with mirror.json")
+    mc.add_argument("vendor_dir", help="the build tool's vendor folder: <target>/vendor.json and files")
+    mc.add_argument("--dest", required=True, help="an empty or new folder for the bundle")
+    mc.set_defaults(run=_mirror_check)
+    mp = msub.add_parser("pack", help="a reproducible tarball of a bundle folder; prints its digest")
+    mp.add_argument("dir")
+    mp.add_argument("--out", required=True)
+    mp.set_defaults(run=_mirror_pack)
+    mg = msub.add_parser("gaps", help="fail only on a left-out package the known list does not name")
+    mg.add_argument("manifest", help="a bundle's mirror.json")
+    mg.add_argument("--known", required=True, help=f"the repo's accepted left-out list ({mirror.KNOWN_SCHEMA})")
+    mg.set_defaults(run=_mirror_gaps)
+    mt = msub.add_parser("trial", help="the bundle plus the known left-out packages, for a blocked-registry build")
+    mt.add_argument("vendor_dir")
+    mt.add_argument("bundle")
+    mt.add_argument("--known", required=True)
+    mt.add_argument("--dest", required=True)
+    mt.set_defaults(run=_mirror_trial)
+
     project.register(sub)
 
     args = parser.parse_args(argv)
     try:
         return args.run(args)
+    except mirror.MirrorError as e:
+        print(f"qqsync mirror: {e}", file=sys.stderr)
+        return 1
     except InitError as e:
         print(f"qqsync init: {e}", file=sys.stderr)
         return 1

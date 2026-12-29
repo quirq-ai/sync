@@ -1,0 +1,140 @@
+# V1-SYN-01: weekly licence-checked dependency bundles for public product repos.
+#
+# bundle (read-only): vendor each product's dependencies with quirq-ai/recipes, keep what the
+#   licence allowlist allows (`qqsync mirror check`), fail only on a left-out package that
+#   mirror/known/<repo>.json does not name (`qqsync mirror gaps`), then fetch the product from the
+#   bundle with every network request sent to a dead proxy (the blocked-registry check), the known
+#   left-out packages standing in for their upstream fetch (`qqsync mirror trial`).
+# publish (packages: write, this job only): push the packed bundle to
+#   ghcr.io/quirq-ai/qq-mirror-<repo>. It runs ONLY when the repository variable
+#   QQ_MIRROR_PUBLISH is "true"; until then the workflow publishes nothing. GitHub's docs say a
+#   package first pushed with GITHUB_TOKEN takes the visibility of the repository running the
+#   workflow, and sync is public: assume the first push is PUBLIC at once.
+name: mirror
+on:
+  schedule:
+    - cron: "41 7 * * 1"  # Monday 07:41 UTC, after the weekly toolchain roll (06:23)
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash  # bash -eo pipefail: a failing command piped into tee still fails its step
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+env:
+  # quirq-ai/recipes with the `vendor` capability. TODO: move to recipes #23's merge commit.
+  RECIPES_COMMIT: 91c68f48958b220a67eb6302b9109086865881ac
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        repo: [xo-space]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: quirq-ai/${{ matrix.repo }}
+          persist-credentials: false
+          path: .qq/product
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: install qqsync (this checkout) and qqrecipes (pinned)
+        id: tools
+        run: |
+          python -m pip install --quiet .
+          python -m venv "$RUNNER_TEMP/recipes"
+          "$RUNNER_TEMP/recipes/bin/pip" install --quiet "qqrecipes @ git+https://github.com/quirq-ai/recipes@$RECIPES_COMMIT"
+          # The product's own interpreter version, read through qqsync (the only parser of repo.toml).
+          v=$(qqsync show .qq/product/infra/repo.toml | python -c "import json, sys; print(json.load(sys.stdin)['toolchains']['python']['version'])")
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::bad toolchain version '$v'"; exit 1; }
+          echo "python=$v" >> "$GITHUB_OUTPUT"
+      # Wheels are chosen for the interpreter, so vendor with exactly the version the product pins.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        id: product-python
+        with:
+          python-version: ${{ steps.tools.outputs.python }}
+      - name: vendor
+        env:
+          PRODUCT_PYTHON: ${{ steps.product-python.outputs.python-path }}
+        run: |
+          echo "TOOLCHAIN_ROOT=$(dirname "$(dirname "$PRODUCT_PYTHON")")" >> "$GITHUB_ENV"
+          echo "product commit: $(git -C .qq/product rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+          "$RUNNER_TEMP/recipes/bin/qqrecipes" execute vendor --repo .qq/product --out "$RUNNER_TEMP/out" \
+            --toolchain "python=$(dirname "$(dirname "$PRODUCT_PYTHON")")"
+      - name: licence check
+        run: |
+          qqsync mirror check "$RUNNER_TEMP/out/vendor" --dest "$RUNNER_TEMP/bundle" | tee -a "$GITHUB_STEP_SUMMARY"
+          qqsync mirror gaps "$RUNNER_TEMP/bundle/mirror.json" --known "mirror/known/${{ matrix.repo }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Mirrored packages an owner should look at before the bundle is public, and why.
+          python -c "import json, sys; m = json.load(open(sys.argv[1])); [print(f'review: {t}/{p[\"name\"]} {p[\"version\"]}: {\"; \".join(p[\"review\"])}') for t, v in sorted(m['targets'].items()) for p in v['mirrored'] if p.get('review')]" "$RUNNER_TEMP/bundle/mirror.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: blocked-registry fetch from the bundle
+        run: |
+          qqsync mirror trial "$RUNNER_TEMP/out/vendor" "$RUNNER_TEMP/bundle" \
+            --known "mirror/known/${{ matrix.repo }}.json" --dest "$RUNNER_TEMP/trial"
+          targets=$(python -c "import json, sys; print(' '.join('--target=' + t for t in json.load(open(sys.argv[1]))['targets']))" "$RUNNER_TEMP/bundle/mirror.json")
+          rm -rf .qq/product/.qq
+          # Every request but github.com (where a git dependency lives) goes to a proxy that does not
+          # answer, so no package registry can serve the fetch: only the bundle can.
+          HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 \
+            http_proxy=http://127.0.0.1:9 NO_PROXY=github.com no_proxy=github.com QQ_VENDOR_DIR="$RUNNER_TEMP/trial" \
+            "$RUNNER_TEMP/recipes/bin/qqrecipes" execute fetch --repo .qq/product --out "$RUNNER_TEMP/out-fetch" \
+            --toolchain "python=$TOOLCHAIN_ROOT" $targets
+      - name: pack
+        run: |
+          mkdir -p "$RUNNER_TEMP/upload"
+          qqsync mirror pack "$RUNNER_TEMP/bundle" --out "$RUNNER_TEMP/upload/bundle.tar" | tee "$RUNNER_TEMP/upload/digest"
+          git -C .qq/product rev-parse HEAD > "$RUNNER_TEMP/upload/commit"
+          echo "bundle $(cat "$RUNNER_TEMP/upload/digest")" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: mirror-${{ matrix.repo }}
+          path: ${{ runner.temp }}/upload
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    needs: bundle
+    if: vars.QQ_MIRROR_PUBLISH == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        repo: [xo-space]
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: mirror-${{ matrix.repo }}
+          path: bundle
+      - uses: oras-project/setup-oras@005458ad77f1c8facd38a094e4af2e69e5607ff4  # v2.0.2
+      - name: push to ghcr.io/quirq-ai/qq-mirror-${{ matrix.repo }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ matrix.repo }}
+        run: |
+          cd bundle
+          commit=$(cat commit)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad product commit"; exit 1; }
+          want=$(cat digest)
+          got="sha256:$(sha256sum bundle.tar | cut -d' ' -f1)"
+          [ "$want" = "$got" ] || { echo "::error::bundle digest $got, packed as $want"; exit 1; }
+          printf '%s' "$GH_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          oras push "ghcr.io/quirq-ai/qq-mirror-$REPO:$commit" \
+            --artifact-type application/vnd.quirq.mirror.v1 \
+            --annotation "org.opencontainers.image.source=https://github.com/quirq-ai/$REPO" \
+            --annotation "org.opencontainers.image.revision=$commit" \
+            bundle.tar:application/vnd.oci.image.layer.v1.tar | tee -a "$GITHUB_STEP_SUMMARY"
+          oras logout ghcr.io
