@@ -245,7 +245,12 @@ from with the package registries out of reach. The build tool writes a vendor fo
 `qqrecipes execute vendor`); sync never looks inside the packages, only at its `vendor.json`.
 
 - `mirror check VENDOR_DIR --dest DIR` keeps packages whose SPDX licence is on the allowlist
-  (`mirror.ALLOWED`) and that ship a licence file, and writes `DIR/mirror.json` (`qq-mirror/1`)
+  (`mirror.ALLOWED`), whose every licence statement agrees with it (an SPDX id, classifier or
+  common name it can read, naming one of its ids), and that ship a non-empty LICENSE, LICENCE or
+  COPYING-type file (AUTHORS, NOTICE and README files do not count; a GNU GPL-family licence file
+  the metadata does not state leaves the package out). It records each file's sha256, marks
+  packages whose licence files mention the GPL or LGPL with `review`, and lists any file in the
+  vendor folder that the report does not name. It writes `DIR/mirror.json` (`qq-mirror/1`)
   listing every package left out with its reason. A git dependency is never mirrored. When a
   package ships no licence text but its metadata states exactly `Apache-2.0`, the mirror adds
   SPDX's unmodified text (pinned by sha256 in `mirror.SUPPLIED`) and marks it
@@ -263,7 +268,11 @@ ships no licence file) and **xo-launchpad** (quirq's own git dependency, fetched
 
 `.github/workflows/mirror.yml` runs weekly (Monday 07:41 UTC) and by hand. Its `bundle` job is
 read-only. Its `publish` job pushes to `ghcr.io/quirq-ai/qq-mirror-<repo>` with `packages: write`,
-and runs only when the repository variable `QQ_MIRROR_PUBLISH` is `true`. Packages start private.
+and runs only when the repository variable `QQ_MIRROR_PUBLISH` is `true`. Assume the first push is
+**public at once**: GitHub's docs say a package created with `GITHUB_TOKEN` takes the visibility of
+the repository that runs the workflow, and sync is public. The tag `:<product commit>` can be
+overwritten by a later week with other contents (requirements are mostly ranges, so the newest
+matching versions are bundled each week): **consumers must pin the bundle by digest**, not by tag.
 
 ## Develop
 

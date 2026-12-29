@@ -49,7 +49,6 @@ SUPPLIED = {
         "agrees": {"Classifier": {"License :: OSI Approved :: Apache Software License"}},
     },
 }
-NOTICE_NAMES = ("notice",)
 VENDOR_SCHEMA = "qq-vendor/1"
 MIRROR_SCHEMA = "qq-mirror/1"
 TOKEN = re.compile(r"\(|\)|[A-Za-z0-9.+-]+")
@@ -156,8 +155,91 @@ def supplied_text(pkg: dict) -> tuple[dict | None, str]:
             "text_source": spec["source"], "stated_in": exact, "path": text}, ""
 
 
-def _is_notice(rel: str) -> bool:
-    return PurePosixPath(rel).name.lower().startswith(NOTICE_NAMES)
+PLAIN_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?")
+PLAIN_VERSION = re.compile(r"[A-Za-z0-9!+_.-]{1,64}")
+LICENCE_TEXT_NAMES = ("license", "licence", "copying")
+NOT_LICENCE_TEXT = ("authors", "notice", "readme", "contributors", "changelog", "history")
+GPL_HEADING = re.compile(r"GNU (LESSER |LIBRARY |AFFERO )?GENERAL PUBLIC LICEN[CS]E", re.I)
+GPL_MENTION = re.compile(r"\b(L?GPL|GNU (LESSER |LIBRARY |AFFERO )?GENERAL PUBLIC LICEN[CS]E)", re.I)
+# What each licence classifier, or a common plain-text licence name, can mean. A statement agrees
+# with a package's licence when it names at least one of its licence ids.
+CLASSIFIER_IDS = {
+    "MIT License": {"MIT", "MIT-0", "MIT-CMU"}, "BSD License": {"BSD-2-Clause", "BSD-3-Clause", "0BSD"},
+    "Apache Software License": {"Apache-2.0"}, "ISC License (ISCL)": {"ISC"},
+    "Python Software Foundation License": {"PSF-2.0", "Python-2.0"},
+    "Mozilla Public License 2.0 (MPL 2.0)": {"MPL-2.0"}, "The Unlicense (Unlicense)": {"Unlicense"},
+    "Zero-Clause BSD (0BSD)": {"0BSD"}, "zlib/libpng License": {"Zlib"},
+    "CC0 1.0 Universal (CC0 1.0) Public Domain Dedication": {"CC0-1.0"},
+    "MIT No Attribution License (MIT-0)": {"MIT-0"},
+}
+TEXT_IDS = {
+    "mit license": {"MIT"}, "the mit license": {"MIT"}, "bsd": {"BSD-2-Clause", "BSD-3-Clause"},
+    "bsd license": {"BSD-2-Clause", "BSD-3-Clause"}, "new bsd license": {"BSD-3-Clause"},
+    "3-clause bsd license": {"BSD-3-Clause"}, "apache 2.0": {"Apache-2.0"}, "apache 2": {"Apache-2.0"},
+    "apache license 2.0": {"Apache-2.0"}, "apache license, version 2.0": {"Apache-2.0"},
+    "apache software license": {"Apache-2.0"}, "isc license": {"ISC"}, "isc": {"ISC"},
+    "mpl 2.0": {"MPL-2.0"}, "psf": {"PSF-2.0"}, "psf license": {"PSF-2.0"},
+}
+
+
+def _plain(value, pattern) -> bool:
+    return isinstance(value, str) and bool(pattern.fullmatch(value)) and ".." not in value
+
+
+def _ids(expr: str) -> set[str]:
+    return {t for t in TOKEN.findall(expr or "") if t not in ("(", ")") and t.upper() not in ("AND", "OR", "WITH")}
+
+
+def _is_spdx(text: str) -> bool:
+    ok, why = licence_allowed(text)
+    return ok or why.endswith("is not on the allowlist")  # parsed, whatever it names
+
+
+def statements_agree(pkg: dict) -> tuple[bool, str]:
+    """Whether every licence statement in the package's metadata agrees with its licence.
+
+    A statement agrees when it names at least one of the licence's ids: an SPDX expression (in
+    License-Expression or License), a licence classifier, or a common licence name. A statement the
+    mirror cannot read (free text such as "non-commercial use only") or one naming another licence
+    leaves the package out. The generic "License :: OSI Approved" classifier says nothing either way."""
+    ids = _ids(pkg.get("license"))
+    for st in pkg.get("license_statements") or []:
+        field, value = (st.get("field"), st.get("value")) if isinstance(st, dict) else (None, None)
+        if not isinstance(value, str):
+            return False, "a licence statement it cannot read"
+        if field == "Classifier":
+            name = value.split(" :: ")[-1]
+            if value.strip() == "License :: OSI Approved":
+                continue
+            said = CLASSIFIER_IDS.get(name)
+        elif field in ("License-Expression", "License"):
+            text = value.strip()
+            said = TEXT_IDS.get(text.lower().rstrip("."))
+            if said is None and _is_spdx(text):
+                said = _ids(text)
+        else:
+            return False, f"a licence statement in field {field!r} it does not know"
+        if not said:
+            return False, f"its licence statement {field}: {value[:120]!r} is not one the mirror can read"
+        if not said & ids:
+            return False, f"its licence statement {field}: {value[:120]!r} conflicts with {pkg.get('license')}"
+    return True, ""
+
+
+def _is_licence_text(path: Path, rel: str) -> bool:
+    """A non-empty LICENSE, LICENCE or COPYING-type file, or a file in a licences folder that is not
+    an AUTHORS, NOTICE or README file."""
+    parts = PurePosixPath(rel).parts
+    base = parts[-1].lower()
+    in_licence_dir = any(p.lower() in ("licenses", "licences", "license", "licence") for p in parts[:-1])
+    named = base.startswith(LICENCE_TEXT_NAMES) or (in_licence_dir and not base.startswith(NOT_LICENCE_TEXT))
+    return named and path.stat().st_size > 0 and bool(path.read_bytes().strip())
+
+
+def _gpl_heading(path: Path) -> bool:
+    return bool(GPL_HEADING.search(path.read_text("utf-8", "replace")[:400]))
+
+
 
 
 def check(vendor_dir: Path, dest: Path) -> dict:
@@ -179,45 +261,77 @@ def check(vendor_dir: Path, dest: Path) -> dict:
         if data.get("schema") != VENDOR_SCHEMA:
             raise MirrorError(f"{report}: schema {data.get('schema')!r}, expected {VENDOR_SCHEMA}")
         kept, left_out = [], []
+        listed = set()
         for pkg in data.get("packages", []):
             name, version = pkg.get("name"), pkg.get("version")
+            listed.update(pkg.get("files", []))
+
+            def leave(reason, **extra):
+                left_out.append({"name": name, "version": version, "license": pkg.get("license"),
+                                 "reason": reason, **extra})
+
             if pkg.get("source") == "vcs":
                 left_out.append({"name": name, "version": version,
                                  "reason": "not mirrored: git dependency, own repo; fetched from its repo"})
                 continue
+            if not (_plain(name, PLAIN_NAME) and _plain(version, PLAIN_VERSION)):
+                leave("name or version is not plain; not used in a path")
+                continue
             ok, why = licence_allowed(pkg.get("license"))
             if not ok:
-                left_out.append({"name": name, "version": version, "license": pkg.get("license"),
-                                 "reason": why + "; a build that needs it still uses the upstream registry"})
+                leave(why + "; a build that needs it still uses the upstream registry")
+                continue
+            agree, why = statements_agree(pkg)
+            if not agree:
+                leave(why + "; a build that needs it still uses the upstream registry")
                 continue
             files = [_inside(report.parent, f) for f in pkg.get("files", [])]
             licences = [_inside(report.parent, f) for f in pkg.get("license_files", [])]
             if not files:
                 raise MirrorError(f"{report}: package {name!r} lists no files")
-            rels = [str(f.relative_to(report.parent.resolve())) for f in licences]
+            root = report.parent.resolve()
+            rels = [str(f.relative_to(root)) for f in licences]
+            gpl_heading = [r for f, r in zip(licences, rels) if _gpl_heading(f)]
+            if gpl_heading and not any("GPL" in i for i in _ids(pkg["license"])):
+                leave(f"its licence file {gpl_heading[0]} is a GNU GPL-family licence, which its"
+                      f" metadata ({pkg['license']}) does not say")
+                continue
             supplied = None
-            if all(_is_notice(r) for r in rels):  # nothing but NOTICE files: no licence text
+            if not any(_is_licence_text(f, r) for f, r in zip(licences, rels)):
                 supplied, why = supplied_text(pkg)
                 if supplied is None:
-                    left_out.append({"name": name, "version": version, "license": pkg.get("license"),
-                                     "reason": why})
+                    leave(why)
                     continue
+            digests = {}
             for src in files + licences:
-                rel = src.relative_to(report.parent.resolve())
+                rel = src.relative_to(root)
                 out = dest / target / rel
                 out.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, out)
+                digests[str(rel)] = hashlib.sha256(out.read_bytes()).hexdigest()
             entry = {"name": name, "version": version, "license": pkg["license"],
-                     "files": [str(f.relative_to(report.parent.resolve())) for f in files],
-                     "license_files": rels}
+                     "files": [str(f.relative_to(root)) for f in files],
+                     "license_files": rels, "sha256": digests}
+            mentions = [r for f, r in zip(licences, rels) if GPL_MENTION.search(f.read_text("utf-8", "replace"))]
+            if mentions:
+                entry["review"] = ("a licence file mentions the GNU GPL or LGPL, for example for a bundled"
+                                   " library: an owner should look before the bundle is public")
+                entry["review_files"] = mentions
             if supplied is not None:
                 rel = f"licenses/{name}-{version}/LICENSE.{supplied['spdx']}.supplied.txt"
                 out = dest / target / rel
                 out.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(supplied.pop("path"), out)
                 entry["license_files"] = rels + [rel]
+                entry["sha256"][rel] = supplied["sha256"]
                 entry["supplied_license"] = {**supplied, "file": rel}
             kept.append(entry)
+        for f in sorted(p for p in (report.parent / "dists").glob("*") if p.is_file()) \
+                if (report.parent / "dists").is_dir() else []:
+            rel = str(f.relative_to(report.parent))
+            if rel not in listed:
+                left_out.append({"name": f.name, "version": None,
+                                 "reason": "a file in the vendor folder that its report does not list"})
         manifest["targets"][target] = {"mirrored": kept, "left_out": left_out}
     (dest / "mirror.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     return manifest

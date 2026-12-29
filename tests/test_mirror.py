@@ -23,10 +23,12 @@ def vendor(tmp_path, packages):
     (base / "dists").mkdir(parents=True)
     (base / "licenses").mkdir()
     for p in packages:
+        p = dict(p)
         for f in p.get("files", []) + p.get("license_files", []):
             (base / f).parent.mkdir(parents=True, exist_ok=True)
-            (base / f).write_text(f"{f}\n")
-    (base / "vendor.json").write_text(json.dumps({"schema": "qq-vendor/1", "packages": packages}))
+            (base / f).write_text(p.get("contents", {}).get(f, f"{f}\n"))
+    (base / "vendor.json").write_text(json.dumps({"schema": "qq-vendor/1", "packages": [
+        {k: v for k, v in p.items() if k != "contents"} for p in packages]}))
     return tmp_path / "vendor"
 
 
@@ -198,3 +200,73 @@ def test_trial_adds_only_the_known_left_out_packages(tmp_path):
     files = sorted(str(p.relative_to(tmp_path / "trial")) for p in (tmp_path / "trial").rglob("*") if p.is_file())
     assert files == ["mirror.json", "server/dists/a-1.0.pkg", "server/dists/composio-1.0.pkg",
                      "server/licenses/a/LICENSE"]  # gpl stays out: a build needing it fails
+
+
+def stated(name, licence, statements, files=("LICENSE",), contents=None):
+    p = pkg(name, licence, lic_files=False)
+    p["license_files"] = [f"licenses/{name}/{f}" for f in files]
+    p["license_statements"] = [{"field": f, "value": v} for f, v in statements]
+    p["contents"] = {f"licenses/{name}/{k}": v for k, v in (contents or {}).items()}
+    return p
+
+
+GPL3_CLASSIFIER = ("Classifier", "License :: OSI Approved :: GNU General Public License v3 (GPLv3)")
+MIT_CLASSIFIER = ("Classifier", "License :: OSI Approved :: MIT License")
+
+
+def test_every_statement_must_agree_and_a_real_licence_file_is_needed(tmp_path):
+    v = vendor(tmp_path, [
+        stated("ok", "MIT", [("License-Expression", "MIT"), MIT_CLASSIFIER, ("Classifier", "License :: OSI Approved")]),
+        stated("either", "Apache-2.0 OR MIT", [("License", "MIT License"),
+                                                ("Classifier", "License :: OSI Approved :: Apache Software License")]),
+        stated("gplclass", "MIT", [("License", "MIT"), GPL3_CLASSIFIER]),
+        stated("twoexpr", "MIT", [("License-Expression", "MIT"), ("License", "GPL-3.0")]),
+        stated("noncomm", "MIT", [("License", "Free for non-commercial use only"), MIT_CLASSIFIER]),
+        stated("gpltext", "MIT", [("License", "GPLv3 only, see terms"), MIT_CLASSIFIER]),
+        stated("gplfile", "MIT", [("License", "MIT")],
+               contents={"LICENSE": "                    GNU GENERAL PUBLIC LICENSE\n Version 3\n"}),
+        stated("authors", "MIT", [("License", "MIT")], files=("AUTHORS",)),
+        stated("readme", "MIT", [("License", "MIT")], files=("licenses/README.md",)),
+        stated("empty", "MIT", [("License", "MIT")], contents={"LICENSE": "  \n"}),
+        stated("apachegpl", "Apache-2.0", [("License", "Apache-2.0"), GPL3_CLASSIFIER], files=("AUTHORS",)),
+        stated("mentions", "MIT-CMU", [("License-Expression", "MIT-CMU")],
+               contents={"LICENSE": "MIT-CMU text\nThe bundled libfoo is under the GNU LGPL 2.1.\n"}),
+    ])
+    m = mirror.check(v, tmp_path / "bundle")
+    t = m["targets"]["server"]
+    kept = {p["name"]: p for p in t["mirrored"]}
+    assert sorted(kept) == ["either", "mentions", "ok"]
+    reasons = {p["name"]: p["reason"] for p in t["left_out"]}
+    assert "conflicts with MIT" in reasons["twoexpr"]
+    for n in ("gplclass", "apachegpl"):  # a classifier the mirror has no mapping for counts against
+        assert "GNU General Public License v3" in reasons[n] and "can read" in reasons[n], reasons[n]
+    for n in ("noncomm", "gpltext"):
+        assert "not one the mirror can read" in reasons[n], reasons[n]
+    assert "GNU GPL-family" in reasons["gplfile"]
+    for n in ("authors", "readme", "empty"):
+        assert reasons[n].startswith("no licence file to ship with it"), reasons[n]
+    assert kept["mentions"]["review_files"] == ["licenses/mentions/LICENSE"] and "review" not in kept["ok"]
+    import hashlib
+    for f, h in kept["ok"]["sha256"].items():
+        assert hashlib.sha256((tmp_path / "bundle" / "server" / f).read_bytes()).hexdigest() == h
+    assert set(kept["ok"]["sha256"]) == {"dists/ok-1.0.pkg", "licenses/ok/LICENSE"}
+
+
+@pytest.mark.parametrize("name, version", [("/../../../../ESC/x", "1.0"), ("ok", "../x"), ("a/b", "1")])
+def test_a_name_that_is_not_plain_is_left_out_and_writes_nothing(tmp_path, name, version):
+    p = apache("x", [{"field": "License-Expression", "value": "Apache-2.0"}])
+    p["name"], p["version"] = name, version
+    v = vendor(tmp_path, [p])
+    m = mirror.check(v, tmp_path / "bundle")
+    assert m["targets"]["server"]["mirrored"] == []
+    assert "not plain" in m["targets"]["server"]["left_out"][0]["reason"]
+    assert sorted(x.name for x in (tmp_path / "bundle").rglob("*")) == ["mirror.json"]
+    assert not (tmp_path / "ESC").exists()
+
+
+def test_a_file_the_report_does_not_list_is_named(tmp_path):
+    v = vendor(tmp_path, [pkg("a", "MIT")])
+    (v / "server" / "dists" / "odd-1.0.tar.bz2").write_bytes(b"x")
+    left = mirror.check(v, tmp_path / "bundle")["targets"]["server"]["left_out"]
+    assert left == [{"name": "odd-1.0.tar.bz2", "version": None,
+                     "reason": "a file in the vendor folder that its report does not list"}]
