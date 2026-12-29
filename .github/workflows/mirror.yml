@@ -25,7 +25,7 @@ concurrency:
   cancel-in-progress: false
 env:
   # quirq-ai/recipes with the `vendor` capability. TODO: move to recipes #23's merge commit.
-  RECIPES_COMMIT: a4050522f93291b39d1a3db116e783bb7674a807
+  RECIPES_COMMIT: 91c68f48958b220a67eb6302b9109086865881ac
 jobs:
   bundle:
     runs-on: ubuntu-24.04
