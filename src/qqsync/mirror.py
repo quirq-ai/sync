@@ -4,7 +4,9 @@ A build tool writes a vendor folder per target: its files and a `vendor.json` re
 (`qq-vendor/1`, written by quirq-ai/recipes `vendor`). This module never looks inside the files: it
 reads the report, keeps only packages whose licence is on the allowlist, and packs the kept files
 with their licence files. Nothing is assumed: a package with no readable licence, a licence off the
-list, or a dependency that comes from a version-control repo is left out and listed in the bundle
+list, no licence file (unless its metadata states exactly a licence in SUPPLIED, whose standard text
+the mirror then ships, marked as supplied), or a dependency that comes from a version-control repo
+is left out and listed in the bundle
 manifest with the reason, so a build that needs it still depends on its upstream.
 
     check VENDOR_DIR --dest DIR     copy what may be mirrored into DIR, with DIR/mirror.json
@@ -29,6 +31,23 @@ ALLOWED = frozenset({
     "MIT", "MIT-0", "MIT-CMU", "BSD-2-Clause", "BSD-3-Clause", "Apache-2.0", "ISC", "PSF-2.0",
     "Python-2.0", "MPL-2.0", "Unlicense", "0BSD", "CC0-1.0", "Zlib",
 })
+# The one licence whose standard text the mirror may supply when a package states it but ships no
+# licence file (coordinator, 2026-12-29). The text is SPDX's, unmodified, pinned by hash.
+SUPPLIED = {
+    "Apache-2.0": {
+        "file": "licences/Apache-2.0.txt",
+        "sha256": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
+        "source": "https://github.com/spdx/license-list-data/blob/"
+                  "31ba1a50e5397e00a304dbadc76531740e89ee48/text/Apache-2.0.txt",  # v3.29.0
+        # What counts as stating exactly this licence: these fields with exactly these values.
+        "exact": {"License-Expression": {"Apache-2.0"},
+                  "License": {"Apache-2.0", "Apache 2.0", "Apache License 2.0",
+                              "Apache License, Version 2.0"}},
+        # Said alongside an exact statement, these agree with it; on their own they name no version.
+        "agrees": {"Classifier": {"License :: OSI Approved :: Apache Software License"}},
+    },
+}
+NOTICE_NAMES = ("notice",)
 VENDOR_SCHEMA = "qq-vendor/1"
 MIRROR_SCHEMA = "qq-mirror/1"
 TOKEN = re.compile(r"\(|\)|[A-Za-z0-9.+-]+")
@@ -104,6 +123,41 @@ def _inside(base: Path, rel: str) -> Path:
     return full
 
 
+def supplied_text(pkg: dict) -> tuple[dict | None, str]:
+    """The licence text the mirror may supply for a package with none, and why not.
+
+    Only for a licence in SUPPLIED, and only when every licence statement in the package's metadata
+    agrees and at least one states it exactly: missing, vague (a classifier with no version) or
+    conflicting statements are refused."""
+    spec = SUPPLIED.get(pkg.get("license"))
+    if spec is None:
+        return None, "no licence file to ship with it"
+    statements = pkg.get("license_statements")
+    if not isinstance(statements, list) or not statements:
+        return None, "no licence file to ship with it, and no licence statement to supply one for"
+    exact = []
+    for st in statements:
+        field, value = (st.get("field"), st.get("value")) if isinstance(st, dict) else (None, None)
+        if value in spec["exact"].get(field, ()):
+            exact.append(f"{field}: {value}")
+        elif value not in spec["agrees"].get(field, ()):
+            return None, f"no licence file to ship with it, and its metadata also says {field}: {value!r}"
+    if not exact:
+        said = "; ".join(f"{st.get('field')}: {st.get('value')}" for st in statements if isinstance(st, dict))
+        return None, (f"no licence file to ship with it, and its metadata does not state {pkg['license']}"
+                      f" exactly (only {said})")
+    text = Path(__file__).parent / spec["file"]
+    data = text.read_bytes()
+    if hashlib.sha256(data).hexdigest() != spec["sha256"]:
+        raise MirrorError(f"{text}: does not match its pinned sha256; the supplied licence text was changed")
+    return {"license_text": "supplied by the mirror", "spdx": pkg["license"], "sha256": spec["sha256"],
+            "text_source": spec["source"], "stated_in": exact, "path": text}, ""
+
+
+def _is_notice(rel: str) -> bool:
+    return PurePosixPath(rel).name.lower().startswith(NOTICE_NAMES)
+
+
 def check(vendor_dir: Path, dest: Path) -> dict:
     """Copy every mirrorable package of every target under VENDOR_DIR into DEST; return the manifest."""
     vendor_dir = Path(vendor_dir)
@@ -138,18 +192,30 @@ def check(vendor_dir: Path, dest: Path) -> dict:
             licences = [_inside(report.parent, f) for f in pkg.get("license_files", [])]
             if not files:
                 raise MirrorError(f"{report}: package {name!r} lists no files")
-            if not licences:
-                left_out.append({"name": name, "version": version, "license": pkg.get("license"),
-                                 "reason": "no licence file to ship with it"})
-                continue
+            rels = [str(f.relative_to(report.parent.resolve())) for f in licences]
+            supplied = None
+            if all(_is_notice(r) for r in rels):  # nothing but NOTICE files: no licence text
+                supplied, why = supplied_text(pkg)
+                if supplied is None:
+                    left_out.append({"name": name, "version": version, "license": pkg.get("license"),
+                                     "reason": why})
+                    continue
             for src in files + licences:
                 rel = src.relative_to(report.parent.resolve())
                 out = dest / target / rel
                 out.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, out)
-            kept.append({"name": name, "version": version, "license": pkg["license"],
-                         "files": [str(f.relative_to(report.parent.resolve())) for f in files],
-                         "license_files": [str(f.relative_to(report.parent.resolve())) for f in licences]})
+            entry = {"name": name, "version": version, "license": pkg["license"],
+                     "files": [str(f.relative_to(report.parent.resolve())) for f in files],
+                     "license_files": rels}
+            if supplied is not None:
+                rel = f"licenses/{name}-{version}/LICENSE.{supplied['spdx']}.supplied.txt"
+                out = dest / target / rel
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(supplied.pop("path"), out)
+                entry["license_files"] = rels + [rel]
+                entry["supplied_license"] = {**supplied, "file": rel}
+            kept.append(entry)
         manifest["targets"][target] = {"mirrored": kept, "left_out": left_out}
     (dest / "mirror.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     return manifest

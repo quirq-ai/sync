@@ -22,7 +22,7 @@ qqsync = "qqsync.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-qqsync = ["schema/*.json"]
+qqsync = ["schema/*.json", "licences/*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

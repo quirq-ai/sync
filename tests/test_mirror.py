@@ -99,3 +99,61 @@ def test_cli(tmp_path, capsys):
     assert main(["mirror", "pack", str(tmp_path / "bundle"), "--out", str(tmp_path / "b.tar")]) == 0
     assert capsys.readouterr().out.startswith("sha256:")
     assert main(["mirror", "check", str(v), "--dest", str(tmp_path / "bundle")]) == 1  # not empty
+
+
+APACHE_CLASSIFIER = {"field": "Classifier", "value": "License :: OSI Approved :: Apache Software License"}
+
+
+def apache(name, statements, lic_files=()):
+    p = pkg(name, "Apache-2.0", lic_files=False)
+    p["license_files"] = list(lic_files)
+    p["license_statements"] = statements
+    return p
+
+
+def test_check_supplies_the_apache_text_only_for_an_exact_statement(tmp_path):
+    v = vendor(tmp_path, [
+        apache("expr", [{"field": "License-Expression", "value": "Apache-2.0"}, APACHE_CLASSIFIER]),
+        apache("field", [{"field": "License", "value": "Apache License, Version 2.0"}],
+               lic_files=["licenses/field/NOTICE"]),
+        apache("vague", [APACHE_CLASSIFIER]),
+        apache("missing", []),
+        apache("conflict", [{"field": "License-Expression", "value": "Apache-2.0"},
+                            {"field": "Classifier", "value": "License :: OSI Approved :: MIT License"}]),
+        apache("other", [{"field": "License", "value": "Apache 2.0 with extra terms"}]),
+        {**pkg("mit", "MIT", lic_files=False), "license_statements": [{"field": "License", "value": "MIT"}]},
+    ])
+    m = mirror.check(v, tmp_path / "bundle")
+    t = m["targets"]["server"]
+    kept = {p["name"]: p for p in t["mirrored"]}
+    assert sorted(kept) == ["expr", "field"]
+    reasons = {p["name"]: p["reason"] for p in t["left_out"]}
+    assert "does not state Apache-2.0 exactly" in reasons["vague"]
+    assert "no licence statement" in reasons["missing"]
+    assert "MIT License" in reasons["conflict"] and "with extra terms" in reasons["other"]
+    assert reasons["mit"] == "no licence file to ship with it"
+    s = kept["field"]["supplied_license"]
+    assert s["license_text"] == "supplied by the mirror" and s["stated_in"] == ["License: Apache License, Version 2.0"]
+    assert s["sha256"] == mirror.SUPPLIED["Apache-2.0"]["sha256"] and "31ba1a50e5" in s["text_source"]
+    # The NOTICE travels with it, and the supplied text is the pinned file, byte for byte.
+    assert kept["field"]["license_files"] == ["licenses/field/NOTICE", s["file"]]
+    bundle = tmp_path / "bundle" / "server"
+    assert (bundle / "licenses/field/NOTICE").exists()
+    shipped = (bundle / s["file"]).read_bytes()
+    import hashlib
+    assert hashlib.sha256(shipped).hexdigest() == s["sha256"]
+    assert shipped.startswith(b"Apache License\nVersion 2.0, January 2004")
+    assert kept["expr"]["supplied_license"]["stated_in"] == ["License-Expression: Apache-2.0"]
+
+
+def test_check_refuses_a_changed_supplied_text(tmp_path, monkeypatch):
+    monkeypatch.setitem(mirror.SUPPLIED["Apache-2.0"], "sha256", "0" * 64)
+    v = vendor(tmp_path, [apache("expr", [{"field": "License-Expression", "value": "Apache-2.0"}])])
+    with pytest.raises(mirror.MirrorError, match="pinned sha256"):
+        mirror.check(v, tmp_path / "bundle")
+
+
+def test_a_package_with_its_own_licence_file_gets_nothing_supplied(tmp_path):
+    v = vendor(tmp_path, [apache("own", [APACHE_CLASSIFIER], lic_files=["licenses/own/LICENSE", "licenses/own/NOTICE"])])
+    kept = mirror.check(v, tmp_path / "bundle")["targets"]["server"]["mirrored"]
+    assert [p["name"] for p in kept] == ["own"] and "supplied_license" not in kept[0]
