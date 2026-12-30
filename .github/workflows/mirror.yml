@@ -73,7 +73,7 @@ jobs:
             --toolchain "python=$(dirname "$(dirname "$PRODUCT_PYTHON")")"
       - name: licence check
         run: |
-          qqsync mirror check "$RUNNER_TEMP/out/vendor" --dest "$RUNNER_TEMP/bundle" | tee -a "$GITHUB_STEP_SUMMARY"
+          qqsync mirror check "$RUNNER_TEMP/out/vendor" --dest "$RUNNER_TEMP/bundle" --licences mirror/licences.json | tee -a "$GITHUB_STEP_SUMMARY"
           qqsync mirror gaps "$RUNNER_TEMP/bundle/mirror.json" --known "mirror/known/${{ matrix.repo }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
           # Mirrored packages an owner should look at before the bundle is public, and why.
           python -c "import json, sys; m = json.load(open(sys.argv[1])); [print(f'review: {t}/{p[\"name\"]} {p[\"version\"]}: {\"; \".join(p[\"review\"])}') for t, v in sorted(m['targets'].items()) for p in v['mirrored'] if p.get('review')]" "$RUNNER_TEMP/bundle/mirror.json" | tee -a "$GITHUB_STEP_SUMMARY"

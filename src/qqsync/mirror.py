@@ -27,12 +27,14 @@ import shutil
 import tarfile
 from pathlib import Path, PurePosixPath
 
-# Licences whose terms allow redistributing the package as it is, with its licence files
-# (coordinator, 2026-12-28 and 2026-12-29). Anything else, and anything unreadable, is left out.
-ALLOWED = frozenset({
-    "MIT", "MIT-0", "MIT-CMU", "BSD-2-Clause", "BSD-3-Clause", "Apache-2.0", "ISC", "PSF-2.0",
-    "Python-2.0", "MPL-2.0", "Unlicense", "0BSD", "CC0-1.0", "Zlib",
-})
+# The licence policy is data, read from a qq-mirror-licences/1 file (this repo's
+# mirror/licences.json) by load_licences(), so the core names no ecosystem. ALLOWED: licences whose
+# terms allow redistributing the package as it is, with its licence files (coordinator, 2026-12-28
+# and 2026-12-29). Anything else, and anything unreadable, is left out. Empty until loaded, so
+# nothing is mirrored without a policy.
+LICENCES_SCHEMA = "qq-mirror-licences/1"
+ALLOWED: frozenset[str] = frozenset()
+LICENCES_DIGEST: str | None = None
 # The one licence whose standard text the mirror may supply when a package states it but ships no
 # licence file (coordinator, 2026-12-29). The text is SPDX's, unmodified, pinned by hash.
 SUPPLIED = {
@@ -164,38 +166,46 @@ GPL_MENTION = re.compile(r"\b([AL]?GPL|GNU\s+((LESSER|LIBRARY|AFFERO)\s+)?GENERA
 # Words that mark a licence text as not the plain permissive one its metadata states.
 DOUBTFUL = re.compile(r"business\s+source|non-?\s*commercial|commons\s+clause|eclipse\s+public\s+license"
                       r"|server\s+side\s+public|elastic\s+license|creative\s+commons\s+attribution", re.I)
-# A phrase each allowed licence's own text carries, to tell its text from a one-line pointer or
-# another licence. Whitespace is collapsed and case ignored before matching.
-FINGERPRINTS = {
-    "MIT": ("permission is hereby granted",), "MIT-0": ("permission is hereby granted",),
-    "MIT-CMU": ("permission to use, copy, modify", "permission is hereby granted"),
-    "BSD-2-Clause": ("redistribution and use in source and binary forms",),
-    "BSD-3-Clause": ("redistribution and use in source and binary forms",),
-    "Apache-2.0": ("apache license", "licensed under the apache license"),
-    "ISC": ("permission to use, copy, modify",), "0BSD": ("permission to use, copy, modify",),
-    "PSF-2.0": ("python software foundation",), "Python-2.0": ("python software foundation",),
-    "MPL-2.0": ("mozilla public license",), "Unlicense": ("free and unencumbered", "unlicense"),
-    "CC0-1.0": ("cc0", "creative commons zero", "no copyright"), "Zlib": ("provided 'as-is'", "provided \"as-is\""),
-}
-# What each licence classifier, or a common plain-text licence name, can mean. A statement agrees
+# From the policy file: a phrase each allowed licence's own text carries, to tell its text from a
+# one-line pointer or another licence (whitespace collapsed and case ignored before matching), and
+# what each licence classifier, or a common plain-text licence name, can mean. A statement agrees
 # with a package's licence when it names at least one of its licence ids.
-CLASSIFIER_IDS = {
-    "MIT License": {"MIT", "MIT-0", "MIT-CMU"}, "BSD License": {"BSD-2-Clause", "BSD-3-Clause", "0BSD"},
-    "Apache Software License": {"Apache-2.0"}, "ISC License (ISCL)": {"ISC"},
-    "Python Software Foundation License": {"PSF-2.0", "Python-2.0"},
-    "Mozilla Public License 2.0 (MPL 2.0)": {"MPL-2.0"}, "The Unlicense (Unlicense)": {"Unlicense"},
-    "Zero-Clause BSD (0BSD)": {"0BSD"}, "zlib/libpng License": {"Zlib"},
-    "CC0 1.0 Universal (CC0 1.0) Public Domain Dedication": {"CC0-1.0"},
-    "MIT No Attribution License (MIT-0)": {"MIT-0"},
-}
-TEXT_IDS = {
-    "mit license": {"MIT"}, "the mit license": {"MIT"}, "bsd": {"BSD-2-Clause", "BSD-3-Clause"},
-    "bsd license": {"BSD-2-Clause", "BSD-3-Clause"}, "new bsd license": {"BSD-3-Clause"},
-    "3-clause bsd license": {"BSD-3-Clause"}, "apache 2.0": {"Apache-2.0"}, "apache 2": {"Apache-2.0"},
-    "apache license 2.0": {"Apache-2.0"}, "apache license, version 2.0": {"Apache-2.0"},
-    "apache software license": {"Apache-2.0"}, "isc license": {"ISC"}, "isc": {"ISC"},
-    "mpl 2.0": {"MPL-2.0"}, "psf": {"PSF-2.0"}, "psf license": {"PSF-2.0"},
-}
+FINGERPRINTS: dict[str, tuple[str, ...]] = {}
+CLASSIFIER_IDS: dict[str, set[str]] = {}
+TEXT_IDS: dict[str, set[str]] = {}
+
+
+def load_licences(path: Path) -> str:
+    """Read the licence policy (qq-mirror-licences/1) into this module; return its sha256."""
+    global ALLOWED, FINGERPRINTS, CLASSIFIER_IDS, TEXT_IDS, LICENCES_DIGEST
+    try:
+        raw = Path(path).read_bytes()
+        data = json.loads(raw)
+    except (OSError, ValueError) as e:
+        raise MirrorError(f"licence policy {path}: cannot read ({e})") from None
+    if not isinstance(data, dict) or data.get("schema") != LICENCES_SCHEMA:
+        raise MirrorError(f"licence policy {path}: schema {data.get('schema') if isinstance(data, dict) else None!r},"
+                          f" expected {LICENCES_SCHEMA}")
+
+    def strings(v) -> bool:
+        return isinstance(v, list) and bool(v) and all(isinstance(x, str) and x for x in v)
+
+    allowed, prints = data.get("allowed"), data.get("fingerprints")
+    tables = (data.get("classifiers"), data.get("plain_names"))
+    if not strings(allowed) or any(not TOKEN.fullmatch(a) or a in ("AND", "OR", "WITH") for a in allowed):
+        raise MirrorError(f"licence policy {path}: `allowed` must list licence ids")
+    if (not isinstance(prints, dict) or set(prints) != set(allowed)
+            or not all(strings(v) for v in prints.values())):
+        raise MirrorError(f"licence policy {path}: `fingerprints` must give phrases for exactly the allowed ids")
+    for table in tables:
+        if not isinstance(table, dict) or not all(
+                isinstance(k, str) and strings(v) and set(v) <= set(allowed) for k, v in table.items()):
+            raise MirrorError(f"licence policy {path}: `classifiers` and `plain_names` map names to allowed ids")
+    ALLOWED = frozenset(allowed)
+    FINGERPRINTS = {k: tuple(p.lower() for p in v) for k, v in prints.items()}
+    CLASSIFIER_IDS, TEXT_IDS = ({k: set(v) for k, v in t.items()} for t in tables)
+    LICENCES_DIGEST = "sha256:" + hashlib.sha256(raw).hexdigest()
+    return LICENCES_DIGEST
 
 
 def _plain(value, pattern) -> bool:
@@ -308,6 +318,8 @@ def review(pkg: dict, texts: list[tuple[str, Path]], nested: list[tuple[str, Pat
 
 def check(vendor_dir: Path, dest: Path) -> dict:
     """Copy every mirrorable package of every target under VENDOR_DIR into DEST; return the manifest."""
+    if not ALLOWED:
+        raise MirrorError("no licence policy loaded (load_licences, or `qqsync mirror check --licences`)")
     vendor_dir = Path(vendor_dir)
     reports = sorted(vendor_dir.glob("*/vendor.json"))
     if not reports:
@@ -315,7 +327,8 @@ def check(vendor_dir: Path, dest: Path) -> dict:
     if dest.exists() and any(dest.iterdir()):
         raise MirrorError(f"{dest} is not empty")
     dest.mkdir(parents=True, exist_ok=True)
-    manifest = {"schema": MIRROR_SCHEMA, "allowed_licences": sorted(ALLOWED), "targets": {}}
+    manifest = {"schema": MIRROR_SCHEMA, "allowed_licences": sorted(ALLOWED),
+                "licence_policy": LICENCES_DIGEST, "targets": {}}
     for report in reports:
         target = report.parent.name
         try:

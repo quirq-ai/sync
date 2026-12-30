@@ -1,10 +1,13 @@
 import json
 import tarfile
+from pathlib import Path
 
 import pytest
 
 from qqsync import mirror
 from qqsync.cli import main
+
+POLICY = Path(__file__).resolve().parent.parent / "mirror" / "licences.json"
 
 
 @pytest.mark.parametrize("expr, ok", [
@@ -95,12 +98,12 @@ def test_pack_refuses_symlinks(tmp_path):
 
 def test_cli(tmp_path, capsys):
     v = vendor(tmp_path, [pkg("a", "MIT"), pkg("b", "GPL-3.0-only")])
-    assert main(["mirror", "check", str(v), "--dest", str(tmp_path / "bundle")]) == 0
+    assert main(["mirror", "check", str(v), "--dest", str(tmp_path / "bundle"), "--licences", str(POLICY)]) == 0
     out = capsys.readouterr().out
     assert "server: 1 mirrored, 1 left out" in out and "left out b 1.0" in out
     assert main(["mirror", "pack", str(tmp_path / "bundle"), "--out", str(tmp_path / "b.tar")]) == 0
     assert capsys.readouterr().out.startswith("sha256:")
-    assert main(["mirror", "check", str(v), "--dest", str(tmp_path / "bundle")]) == 1  # not empty
+    assert main(["mirror", "check", str(v), "--dest", str(tmp_path / "bundle"), "--licences", str(POLICY)]) == 1  # not empty
 
 
 APACHE_CLASSIFIER = {"field": "Classifier", "value": "License :: OSI Approved :: Apache Software License"}
@@ -316,3 +319,33 @@ def test_the_review_list(tmp_path):
     assert "no licence file is recognisably the text of MIT" in r["pointer"]
     assert "business source" in r["bsl"] and "AGPL" in r["agpl"]
     assert r["clean"] == ""
+
+
+def test_check_refuses_to_run_without_a_licence_policy(tmp_path, monkeypatch):
+    monkeypatch.setattr(mirror, "ALLOWED", frozenset())
+    with pytest.raises(mirror.MirrorError, match="no licence policy"):
+        mirror.check(tmp_path, tmp_path / "bundle")
+
+
+def test_bundle_names_its_licence_policy(tmp_path):
+    v = vendor(tmp_path, [pkg("idna", "BSD-3-Clause")])
+    m = mirror.check(v, tmp_path / "bundle")
+    assert m["licence_policy"] == "sha256:" + __import__("hashlib").sha256(POLICY.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("change, match", [
+    (lambda d: d.update(schema="other/1"), "schema"),
+    (lambda d: d.update(allowed=["MIT", "OR"]), "allowed"),
+    (lambda d: d["fingerprints"].pop("MIT"), "fingerprints"),
+    (lambda d: d["classifiers"].update({"GNU GPL": ["GPL-3.0-only"]}), "classifiers"),
+    (lambda d: d.update(plain_names=[]), "plain_names"),
+])
+def test_licence_policy_is_validated(tmp_path, change, match):
+    data = json.loads(POLICY.read_text())
+    change(data)
+    bad = tmp_path / "licences.json"
+    bad.write_text(json.dumps(data))
+    with pytest.raises(mirror.MirrorError, match=match):
+        mirror.load_licences(bad)
+    with pytest.raises(mirror.MirrorError, match="cannot read"):
+        mirror.load_licences(tmp_path / "missing.json")
