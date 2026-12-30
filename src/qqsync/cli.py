@@ -18,7 +18,8 @@
     qqsync init DIR --kind KIND [--kind KIND ...] --kinds KINDS_TOML --promoted PROMOTED_TOML
                 --qq-version V                     write DIR/infra/repo.toml for a new repo: one
                                                    target per kind and the toolchains they need.
-    qqsync mirror check VENDOR_DIR --dest DIR      copy the packages whose licence may be mirrored,
+    qqsync mirror check VENDOR_DIR --dest DIR [--licences FILE]
+                                                   copy the packages whose licence may be mirrored,
                                                    with DIR/mirror.json listing what was left out.
     qqsync mirror pack DIR --out FILE              a reproducible tarball of DIR; prints its digest.
     qqsync mirror gaps MIRROR_JSON --known FILE    fail only on a newly left-out package.
@@ -121,6 +122,7 @@ def _init(args: argparse.Namespace) -> int:
 
 
 def _mirror_check(args: argparse.Namespace) -> int:
+    mirror.load_licences(Path(args.licences))
     manifest = mirror.check(Path(args.vendor_dir), Path(args.dest))
     for target, t in sorted(manifest["targets"].items()):
         print(f"{target}: {len(t['mirrored'])} mirrored, {len(t['left_out'])} left out")
@@ -234,6 +236,8 @@ def main(argv: list[str] | None = None) -> int:
     mc = msub.add_parser("check", help="copy what may be mirrored from a vendor folder, with mirror.json")
     mc.add_argument("vendor_dir", help="the build tool's vendor folder: <target>/vendor.json and files")
     mc.add_argument("--dest", required=True, help="an empty or new folder for the bundle")
+    mc.add_argument("--licences", default="mirror/licences.json",
+                    help=f"the licence policy ({mirror.LICENCES_SCHEMA}; default: %(default)s)")
     mc.set_defaults(run=_mirror_check)
     mp = msub.add_parser("pack", help="a reproducible tarball of a bundle folder; prints its digest")
     mp.add_argument("dir")

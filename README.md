@@ -244,9 +244,12 @@ A product's dependencies, licence-checked, as one reproducible tarball that a bu
 from with the package registries out of reach. The build tool writes a vendor folder (quirq-ai/recipes
 `qqrecipes execute vendor`); sync never looks inside the packages, only at its `vendor.json`.
 
-- `mirror check VENDOR_DIR --dest DIR` keeps packages whose SPDX licence is on the allowlist
-  (`mirror.ALLOWED`), whose every licence statement agrees with it (an SPDX id, classifier or
-  common name it can read, naming one of its ids), and that ship a non-empty LICENSE, LICENCE or
+- `mirror check VENDOR_DIR --dest DIR [--licences FILE]` keeps packages whose SPDX licence is on
+  the allowlist in the licence policy, `mirror/licences.json` (`qq-mirror-licences/1`: the allowed
+  ids, a phrase each one's own text carries, and what each metadata licence name can mean). The
+  policy is data, not code, so sync's core names no ecosystem; its sha256 is recorded in
+  `mirror.json` as `licence_policy`. Packages are kept when every licence statement agrees with it (an SPDX id, classifier or
+  common name it can read, naming one of its ids), and they ship a non-empty LICENSE, LICENCE or
   COPYING-type file (AUTHORS, NOTICE and README files do not count; a GNU GPL-family licence file
   the metadata does not state leaves the package out). An SPDX statement must itself be allowed (`MIT AND GPL-3.0-only` is not). It records each
   file's sha256, ships the licence files of packages vendored inside a package, and marks with
